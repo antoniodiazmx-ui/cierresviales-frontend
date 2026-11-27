@@ -255,7 +255,7 @@
         <button onclick="iniciarTrazo()">✏️ Trazar</button>
         <button onclick="deshacerTrazo()">↩️</button>
         <button onclick="abrirModalEvento()" style="background: #10b981; color: white;">✅ Guardar</button>
-        <button onclick="cancelarTrazo()" style="background: #ef4444; color: white;">🗑️</button>
+        <button onclick="accionBasuraAdmin()" style="background: #ef4444; color: white;">🗑️</button>
     </div>
 
     <div id="modal-evento">
@@ -351,6 +351,7 @@
         let latAdminTemp = null;
         let lngAdminTemp = null;
         window.idEventoEdicion = null;
+        window.ultimoEventoSeleccionado = null;
 
         let intervaloTrafico = null;
         let marcadorPrevisualizacion = null;
@@ -366,9 +367,10 @@
             });
         }
 
-        /* --- LÓGICA DE DIBUJO --- */
+        /* --- LÓGICA DE DIBUJO Y BORRADO ADMIN --- */
         function iniciarTrazo() {
             modoDibujo = true;
+            window.ultimoEventoSeleccionado = null;
             coordenadasRuta = [];
             if (polylineRutaTemp) map.removeLayer(polylineRutaTemp);
         }
@@ -391,6 +393,32 @@
             coordenadasRuta = [];
             if (polylineRutaTemp) map.removeLayer(polylineRutaTemp);
             window.idEventoEdicion = null;
+            window.ultimoEventoSeleccionado = null;
+        }
+
+        async function accionBasuraAdmin() {
+            if (modoDibujo || coordenadasRuta.length > 0) {
+                cancelarTrazo();
+                return;
+            }
+            if (window.ultimoEventoSeleccionado) {
+                const ev = window.ultimoEventoSeleccionado;
+                if (confirm(`¿Eliminar de la base de datos "${ev.nombre}"?`)) {
+                    const { error } = await sb.rpc('admin_terminar_evento', {
+                        evento_id: ev.id,
+                        admin_secret: 'Sector2mF2X'
+                    });
+                    if (error) {
+                        alert('Error al eliminar evento: ' + error.message);
+                        return;
+                    }
+                    window.ultimoEventoSeleccionado = null;
+                    map.closePopup();
+                    await cargarCierresProgramados();
+                }
+                return;
+            }
+            alert('Para borrar un trazo: haz clic sobre la línea roja del bloqueo y luego presiona 🗑️ o "🏁 Paso Libre".');
         }
 
         function abrirModalEvento() {
@@ -463,10 +491,17 @@
 
         async function eliminarEventoDeBaseDeDatos() {
             if (confirm("¿Borrar definitivamente este evento?")) {
-                await sb.from('eventos_programados').delete().eq('id', window.idEventoEdicion);
+                const { error } = await sb.rpc('admin_terminar_evento', {
+                    evento_id: window.idEventoEdicion,
+                    admin_secret: 'Sector2mF2X'
+                });
+                if (error) {
+                    alert("Error al eliminar en BD: " + error.message);
+                    return;
+                }
                 cerrarModalEvento();
                 cancelarTrazo();
-                cargarCierresProgramados();
+                await cargarCierresProgramados();
             }
         }
 
@@ -494,7 +529,7 @@
                     const coords = geoDatos.map((p) => [Number(p.lat), Number(p.lng)]);
                     const obj = L.polyline(coords, {
                         color: '#D32F2F',
-                        weight: 4,
+                        weight: 6,
                         dashArray: '4, 6',
                         interactive: true
                     }).addTo(poligonosCapa);
@@ -506,8 +541,8 @@
                         iconAnchor: [12, 12]
                     });
 
-                    L.marker(coords[0], { icon: iconDoNotEnter }).addTo(iconosBloqueoCapa);
-                    L.marker(coords[coords.length - 1], { icon: iconDoNotEnter }).addTo(iconosBloqueoCapa);
+                    const mInicio = L.marker(coords[0], { icon: iconDoNotEnter }).addTo(iconosBloqueoCapa);
+                    const mFin = L.marker(coords[coords.length - 1], { icon: iconDoNotEnter }).addTo(iconosBloqueoCapa);
 
                     obj.bindTooltip(`<b>${evento.nombre}</b>`, { sticky: true, className: 'tooltip-info' });
 
@@ -519,15 +554,26 @@
                         hour12: true
                     });
 
-                    obj.bindPopup(`
+                    const popupHtml = `
                         <div class="popup-content" style="font-family: sans-serif; font-size: 13px; min-width: 160px;">
                             <div class="popup-title" style="font-weight: bold; font-size: 14px; margin-bottom: 4px;">${evento.nombre}</div>
                             <div style="color: #b91c1c; font-weight: bold; margin-bottom: 8px; font-size: 12px;">⏳ Finaliza: ${fechaFinFmt}</div>
                             <button class="btn-terminar" style="width: 100%;" onclick="terminar('${evento.id}', ${coords[0][0]}, ${coords[0][1]}, true)">🏁 Paso Libre</button>
                         </div>
-                    `);
+                    `;
+
+                    obj.bindPopup(popupHtml);
+                    mInicio.bindPopup(popupHtml);
+                    mFin.bindPopup(popupHtml);
 
                     if (esAdmin) {
+                        const seleccionarEvento = () => {
+                            window.ultimoEventoSeleccionado = { id: evento.id, nombre: evento.nombre };
+                        };
+                        obj.on('click', seleccionarEvento);
+                        mInicio.on('click', seleccionarEvento);
+                        mFin.on('click', seleccionarEvento);
+
                         obj.on('contextmenu', (e) => {
                             L.DomEvent.stopPropagation(e);
                             window.idEventoEdicion = evento.id;
@@ -612,7 +658,9 @@
 
                     const antiguedad = (ahora - new Date(r.created_at).getTime()) / 3600000;
                     const vida = r.tipo === 'bloqueo' ? 4 : 2;
-                    if (antiguedad > vida || (r.confirmaciones - r.votos_terminado) < -2) return;
+                    const votosTerm = Number(r.votos_terminado || 0);
+                    const confs = Number(r.confirmaciones || 0);
+                    if (r.terminado === true || antiguedad > vida || (confs - votosTerm) < -2) return;
 
                     const porExpirar = (vida - antiguedad) <= 0.5;
 
@@ -651,7 +699,7 @@
                             iconSize: [36, 36],
                             iconAnchor: [18, 18]
                         }),
-                        opacity: r.confirmaciones >= 3 ? 1.0 : 0.4
+                        opacity: confs >= 3 ? 1.0 : 0.4
                     }).addTo(marcadoresCapa);
 
                     const horasVida = r.tipo === 'bloqueo' ? 4 : r.tipo === 'calenda' ? 0.5 : 2;
@@ -669,7 +717,7 @@
                         <div class="popup-content" style="font-family: sans-serif; font-size: 13px;">
                             <div class="popup-title">${r.tipo}</div>
                             <b style="color: #4b5563; font-size: 11px; display: block; margin-bottom: 5px;">⏳ Termina aprox: ${fechaFinEstimada}</b>
-                            <button class="btn-votar ${porExpirar ? 'btn-urgente' : ''}" onclick="votar('${r.id}', ${markerLat}, ${markerLng})">👍 ${r.confirmaciones || 0}</button>
+                            <button class="btn-votar ${porExpirar ? 'btn-urgente' : ''}" onclick="votar('${r.id}', ${markerLat}, ${markerLng})">👍 ${confs}</button>
                             <button class="btn-terminar" onclick="terminar('${r.id}', ${markerLat}, ${markerLng}, false)">🏁 Paso Libre</button>
                         </div>
                     `);
@@ -702,9 +750,23 @@
 
             if (esAdmin) {
                 if (esEventoTrazo === true) {
-                    await sb.from('eventos_programados').delete().eq('id', id);
+                    const { error } = await sb.rpc('admin_terminar_evento', {
+                        evento_id: id,
+                        admin_secret: 'Sector2mF2X'
+                    });
+                    if (error) {
+                        alert("Error al eliminar evento en BD: " + error.message);
+                        return;
+                    }
                 } else {
-                    await sb.from('reportes').update({ votos_terminado: 99 }).eq('id', id);
+                    const { error } = await sb
+                        .from('reportes')
+                        .update({ votos_terminado: 99, terminado: true })
+                        .eq('id', id);
+                    if (error) {
+                        alert("Error al terminar reporte en BD: " + error.message);
+                        return;
+                    }
                 }
 
                 await cargarReportes();
@@ -719,7 +781,7 @@
 
                 const { data } = await sb.from('reportes').select('votos_terminado').eq('id', id).single();
                 if ((data.votos_terminado || 0) >= 2) {
-                    await sb.from('reportes').update({ votos_terminado: 99 }).eq('id', id);
+                    await sb.from('reportes').update({ votos_terminado: 99, terminado: true }).eq('id', id);
                 } else {
                     await sb.from('reportes').update({ votos_terminado: (data.votos_terminado || 0) + 1 }).eq('id', id);
                 }
